@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -121,6 +122,7 @@ def recommend(
     limit: int = 10,
     source: str = "HOME",
     request_id: str | None = None,
+    exclude_ids: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> RecommendationResult:
     """Sinh danh sách gợi ý cho user."""
     started = datetime.now()
@@ -165,7 +167,17 @@ def recommend(
             "boost": weights["boost"],
         }
 
-    items = rank_candidates(candidates, profile, user_vector, started, limit, weights)
+    excluded = set(exclude_ids or ())
+    if excluded:
+        unseen = [c for c in candidates if c.listing_id not in excluded]
+        seen = [c for c in candidates if c.listing_id in excluded]
+        items = rank_candidates(unseen, profile, user_vector, started, limit, weights) if unseen else []
+        if len(items) < limit and seen:
+            fill = rank_candidates(seen, profile, user_vector, started, len(seen), weights)
+            random.shuffle(fill)
+            items.extend(fill[: limit - len(items)])
+    else:
+        items = rank_candidates(candidates, profile, user_vector, started, limit, weights)
 
     latency_ms = int((datetime.now() - started).total_seconds() * 1000)
     _log_request(

@@ -44,7 +44,7 @@ def _nearby_properties(session, ward_ids, province_ids, radius_km):
 
 def search_with_suggestions(session, filters, *, radius_km=5, price_tolerance_pct=20,
                             price_tolerance_max_vnd=500_000, area_tolerance_pct=15,
-                            area_tolerance_max_m2=5, limit=8):
+                            area_tolerance_max_m2=5, limit=8, exclude_ids=None):
     wards, provinces = resolve_locations(session, filters.ward_or_area, filters.province)
     amenities, unknown = resolve_amenity_ids(session, filters.amenities)
     if unknown:
@@ -56,7 +56,7 @@ def search_with_suggestions(session, filters, *, radius_km=5, price_tolerance_pc
             province_ids=provinces, amenity_ids=amenities, property_distances=nearby,
             price_tolerance_pct=tolerance, price_tolerance_max_vnd=price_tolerance_max_vnd,
             area_tolerance_pct=area_tolerance, area_tolerance_max_m2=area_tolerance_max_m2,
-            limit=limit,
+            limit=limit, exclude_ids=exclude_ids,
         )
 
     exact = fetch()
@@ -111,9 +111,15 @@ def search_with_suggestions(session, filters, *, radius_km=5, price_tolerance_pc
     return []
 
 
-def compose_suggestions(listings, filters, *, price_tolerance_pct=20, price_tolerance_max_vnd=500_000):
+def compose_suggestions(listings, filters, *, price_tolerance_pct=20, price_tolerance_max_vnd=500_000,
+                        exhausted_more=False):
     """Deterministic explanation prevents an LLM calling relaxed matches exact matches."""
     if not listings:
+        if exhausted_more:
+            return (
+                "Mình đã hiển thị tất cả phòng phù hợp với yêu cầu hiện tại rồi. "
+                "Bạn muốn nới rộng khoảng giá, đổi khu vực hay bớt tiện ích để mình tìm thêm nhé?"
+            )
         question = "Bạn muốn đổi phường hoặc cho biết một địa điểm cụ thể để tìm gần đó không?"
         if filters.price_max is not None and price_tolerance_pct:
             _, ceiling = expanded_bounds(None, filters.price_max, price_tolerance_pct, price_tolerance_max_vnd)

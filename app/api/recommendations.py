@@ -17,10 +17,23 @@ router = APIRouter(prefix="/ai", tags=["ai"])
 def recommendations(
     limit: int = Query(default=10, ge=1, le=50),
     source: str = Query(default="HOME", pattern="^(HOME|SEARCH|CHATBOT)$"),
+    exclude_ids: list[str] = Query(default=[]),
     user: AuthenticatedUser = Depends(get_current_user),
     session: Session = Depends(get_core_session),
 ) -> dict:
-    result = recommend(session, user.id, limit=limit, source=source)
+    normalized_exclude = [
+        item.strip()
+        for raw in exclude_ids
+        for item in raw.split(",")
+        if item.strip()
+    ]
+    result = recommend(
+        session,
+        user.id,
+        limit=limit,
+        source=source,
+        exclude_ids=normalized_exclude,
+    )
     return {
         "request_id": result.request_id,
         "cold_start": result.cold_start,

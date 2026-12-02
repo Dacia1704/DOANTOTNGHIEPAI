@@ -72,6 +72,50 @@ def last_filters_of(session: Session, conversation_id: str) -> dict | None:
     ).scalar_one_or_none()
 
 
+def shown_listing_ids_of(session: Session, conversation_id: str) -> list[str]:
+    """Danh sách listing_id đã hiển thị ở các lượt trước trong cùng hội thoại."""
+    rows = session.execute(
+        select(AiMessage.listing_ids)
+        .where(
+            AiMessage.conversation_id == conversation_id,
+            AiMessage.role == "ASSISTANT",
+            AiMessage.listing_ids.is_not(None),
+        )
+        .order_by(AiMessage.created_at.asc())
+    ).scalars()
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for batch in rows:
+        if not isinstance(batch, list):
+            continue
+        for lid in batch:
+            if isinstance(lid, str) and lid and lid not in seen_set:
+                seen_set.add(lid)
+                seen.append(lid)
+    return seen
+
+
+_MORE_OPTIONS_CUES = (
+    "lua chon khac",
+    "phong khac",
+    "goi y khac",
+    "them lua chon",
+    "them phong",
+    "xem them",
+    "con phong nao khac",
+    "con phong khac",
+    "doi phong khac",
+    "con lua chon nao",
+    "cac lua chon khac",
+)
+
+
+def is_more_options_request(text: str) -> bool:
+    """Nhận diện câu hỏi xin thêm các lựa chọn phòng khác với danh sách đã gợi ý."""
+    norm = normalize(text)
+    return any(cue in norm for cue in _MORE_OPTIONS_CUES)
+
+
 def merge_filters(
     delta: SearchFilters,
     previous: dict | None,

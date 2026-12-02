@@ -29,10 +29,12 @@ from app.chat.service import (
     apply_explicit_filters,
     apply_profile_defaults_to_filters,
     get_or_create_conversation,
+    is_more_options_request,
     last_filters_of,
     load_catalogue,
     merge_filters,
     profile_defaults,
+    shown_listing_ids_of,
     validate_extracted,
     ward_name_lookup,
 )
@@ -85,6 +87,7 @@ def _prepare(body, user_id):
     with ai_session_factory() as session:
         cid = get_or_create_conversation(session, user_id, body.conversation_id)
         previous = last_filters_of(session, cid)
+        shown_ids = shown_listing_ids_of(session, cid)
         previous_intent = session.scalar(select(AiMessage.intent).where(
             AiMessage.conversation_id == cid, AiMessage.role == "ASSISTANT")
             .order_by(AiMessage.created_at.desc()).limit(1))
@@ -94,13 +97,14 @@ def _prepare(body, user_id):
         return (
             cid,
             previous,
+            shown_ids,
             catalogue,
             profile_defaults(session, user_id),
             ward_name_lookup(session),
         )
 
 
-def _search(filters):
+def _search(filters, exclude_ids=None):
     with core_session_factory() as session:
         settings = get_settings()
         return search_with_suggestions(
@@ -109,6 +113,7 @@ def _search(filters):
             price_tolerance_max_vnd=settings.chat_price_tolerance_max_vnd,
             area_tolerance_pct=settings.chat_area_tolerance_pct,
             area_tolerance_max_m2=settings.chat_area_tolerance_max_m2, limit=8,
+            exclude_ids=exclude_ids,
         )
 
 
@@ -159,7 +164,7 @@ def _finish(turn, gateway, day):
     return message_id
 
 
-async def _turn_events(turn, gateway, previous, catalogue, profile, ward_lookup):
+async def _turn_events(turn, gateway, previous, catalogue, profile, ward_lookup, *, shown_ids=()):
     greeting = small_talk_reply(turn.message)
     if greeting:
         turn.intent, turn.status = "CLARIFY", "OK"
@@ -196,29 +201,35 @@ async def _turn_events(turn, gateway, previous, catalogue, profile, ward_lookup)
         previous,
         validator=validate_result,
     )
+    want_more = bool(previous and is_more_options_request(turn.message))
     turn.intent = result.intent
     if result.intent in ("CLARIFY", "OUT_OF_SCOPE"):
-        turn.status = result.intent
-        reply = result.clarification_question or (
-            OUT_OF_SCOPE_REPLY
-            if result.intent == "OUT_OF_SCOPE"
-            else "Mình chưa hiểu rõ ý bạn. Bạn nói thêm một chút về nhu cầu tìm phòng nhé?"
-        )
-        turn.filters = previous or {}
-        turn.parts.append(reply)
-        yield _sse("token", {"text": reply})
-        return
+        if want_more:
+            turn.intent = "FOLLOW_UP"
+        else:
+            turn.status = result.intent
+            reply = result.clarification_question or (
+                OUT_OF_SCOPE_REPLY
+                if result.intent == "OUT_OF_SCOPE"
+                else "Mình chưa hiểu rõ ý bạn. Bạn nói thêm một chút về nhu cầu tìm phòng nhé?"
+            )
+            turn.filters = previous or {}
+            turn.parts.append(reply)
+            yield _sse("token", {"text": reply})
+            return
     explicit_filters = merge_filters(result.filters, previous)
     filters = apply_profile_defaults_to_filters(explicit_filters, profile, ward_lookup)
     # Persist only conversational intent; profile defaults are re-applied per turn.
     turn.filters = explicit_filters.model_dump(exclude_none=True)
-    payloads = await asyncio.to_thread(_search, filters)
+    exclude_ids = shown_ids if want_more else ()
+    payloads = await asyncio.to_thread(_search, filters, exclude_ids)
     turn.listing_ids = [p["id"] for p in payloads]
     yield _sse("listings", {"items": payloads})
     if not payloads or payloads[0].get("match_type"):
         reply = compose_suggestions(payloads, filters,
                                     price_tolerance_pct=get_settings().chat_price_tolerance_pct,
-                                    price_tolerance_max_vnd=get_settings().chat_price_tolerance_max_vnd)
+                                    price_tolerance_max_vnd=get_settings().chat_price_tolerance_max_vnd,
+                                    exhausted_more=want_more)
         turn.parts.append(reply)
         yield _sse("token", {"text": reply})
         turn.status = "OK"
@@ -253,7 +264,7 @@ async def chat(
     request_id = get_request_id() or str(uuid.uuid4())
     prepared = await asyncio.to_thread(_prepare, body, user.id)
     day = await asyncio.to_thread(usage_tracker.reserve_chat, user.id, request_id)
-    cid, previous, catalogue, profile, wards = prepared
+    cid, previous, shown_ids, catalogue, profile, wards = prepared
     turn = Turn(request_id, cid, user.id, body.message)
 
     async def events():
@@ -262,7 +273,7 @@ async def chat(
             yield _sse("meta", {"request_id": request_id, "conversation_id": cid})
             async with asyncio.timeout(get_settings().chat_timeout_seconds):
                 async with aclosing(
-                    _turn_events(turn, gateway, previous, catalogue, profile, wards)
+                    _turn_events(turn, gateway, previous, catalogue, profile, wards, shown_ids=shown_ids)
                 ) as stream:
                     async for event in stream:
                         yield event

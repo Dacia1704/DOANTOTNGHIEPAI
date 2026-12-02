@@ -15,7 +15,7 @@ from app.db.inventory import (
     ordered_inventory,
     require_amenities,
 )
-from app.db.models_core import Amenity, Property, Province, Room, RoomType, Ward
+from app.db.models_core import Amenity, Listing, Property, Province, Room, RoomType, Ward
 
 
 class FilterResolutionError(ValueError):
@@ -192,6 +192,7 @@ def fetch_listing_cards(
     area_tolerance_max_m2=5,
     limit=20,
     property_distances=None,
+    exclude_ids=None,
 ):
     stmt = build_listing_query(
         filters, price_tolerance_pct=price_tolerance_pct,
@@ -199,6 +200,8 @@ def fetch_listing_cards(
         area_tolerance_pct=area_tolerance_pct,
         area_tolerance_max_m2=area_tolerance_max_m2, limit=None,
     )
+    if exclude_ids:
+        stmt = stmt.where(Listing.id.not_in(list(exclude_ids)))
     if ward_ids:
         stmt = stmt.where(Property.ward_id.in_(ward_ids))
     if province_ids:

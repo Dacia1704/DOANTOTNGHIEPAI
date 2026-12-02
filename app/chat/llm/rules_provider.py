@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from app.chat.locations import named_place, named_ward
 from app.chat.normalize import normalize
 from app.chat.schemas import ExtractResult, SearchFilters
+from app.chat.service import is_more_options_request
 
 # Số tiền: "3tr", "3 triệu", "2tr5", "2m5", "2.5tr", "3,5 triệu", "3 củ", "4 triệu rưỡi", "2500k"
 _MONEY = re.compile(
@@ -242,8 +243,8 @@ def extract_filters_by_rules(text: str, catalogue: dict) -> ExtractResult:
             filters.room_type = room_type
             break
 
-    # Câu nối tiếp dạng "còn phòng nào rẻ hơn không" -> FOLLOW_UP.
-    if _is_cheaper_followup(normalized_text):
+    # Câu nối tiếp dạng "còn phòng nào rẻ hơn không" hoặc "thêm lựa chọn khác" -> FOLLOW_UP.
+    if _is_cheaper_followup(normalized_text) or is_more_options_request(text):
         return ExtractResult(
             intent="FOLLOW_UP",
             filters=SearchFilters(),
