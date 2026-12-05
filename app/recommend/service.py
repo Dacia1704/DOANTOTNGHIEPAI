@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models_ai import RecommendationRequest
 from app.db.models_core import (
+    ListingSearchHistory,
     TenantProfile,
     TenantProfileAmenity,
     TenantProfileWard,
@@ -115,6 +116,84 @@ def load_profile(session: Session, user_id: str) -> ProfileSnapshot | None:
     )
 
 
+def load_search_history_fallback(
+    session: Session,
+    user_id: str,
+    limit: int = 10,
+) -> dict:
+    """Rút trích tín hiệu khu vực, giá, diện tích, loại phòng từ lịch sử tìm kiếm gần nhất."""
+    rows = session.execute(
+        select(ListingSearchHistory)
+        .where(ListingSearchHistory.user_id == user_id)
+        .order_by(ListingSearchHistory.created_at.desc())
+        .limit(limit)
+    ).scalars().all()
+
+    signals: dict = {}
+    for row in rows:
+        if "province_id" not in signals and row.province_id:
+            signals["province_id"] = row.province_id
+        if "ward_id" not in signals and row.ward_id:
+            if "province_id" not in signals or not row.province_id or row.province_id == signals["province_id"]:
+                signals["ward_id"] = row.ward_id
+                if "province_id" not in signals and row.province_id:
+                    signals["province_id"] = row.province_id
+        if "price" not in signals and (row.price_min is not None or row.price_max is not None):
+            signals["price"] = (row.price_min, row.price_max)
+        if "area" not in signals and (row.area_min is not None or row.area_max is not None):
+            signals["area"] = (row.area_min, row.area_max)
+        if "room_type_id" not in signals and row.room_type_id:
+            signals["room_type_id"] = row.room_type_id
+    return signals
+
+
+def apply_search_history_to_profile(
+    profile: ProfileSnapshot,
+    signals: dict,
+) -> ProfileSnapshot:
+    """Bù các trường còn trống của ProfileSnapshot từ lịch sử tìm kiếm (không ghi đè hồ sơ đã lưu)."""
+    if not signals or not profile.allow_personalization:
+        return profile
+
+    if profile.desired_province_id is None and signals.get("province_id"):
+        profile.desired_province_id = signals["province_id"]
+    if (
+        profile.desired_ward_id is None
+        and not profile.extra_ward_ids
+        and signals.get("ward_id")
+    ):
+        # Chỉ ghép ward từ lịch sử nếu cùng tỉnh (hoặc chưa khóa tỉnh).
+        if (
+            profile.desired_province_id is None
+            or signals.get("province_id") is None
+            or signals.get("province_id") == profile.desired_province_id
+        ):
+            profile.desired_ward_id = signals["ward_id"]
+
+    if "price" in signals:
+        s_min, s_max = signals["price"]
+        if profile.price_min is None and s_min is not None:
+            if profile.price_max is None or s_min <= profile.price_max:
+                profile.price_min = s_min
+        if profile.price_max is None and s_max is not None:
+            if profile.price_min is None or s_max >= profile.price_min:
+                profile.price_max = s_max
+
+    if "area" in signals:
+        a_min, a_max = signals["area"]
+        if profile.area_min is None and a_min is not None:
+            if profile.area_max is None or a_min <= profile.area_max:
+                profile.area_min = a_min
+        if profile.area_max is None and a_max is not None:
+            if profile.area_min is None or a_max >= profile.area_min:
+                profile.area_max = a_max
+
+    if profile.desired_room_type_id is None and signals.get("room_type_id"):
+        profile.desired_room_type_id = signals["room_type_id"]
+
+    return profile
+
+
 def recommend(
     session: Session,
     user_id: str,
@@ -131,6 +210,9 @@ def recommend(
     profile = load_profile(session, user_id) or ProfileSnapshot()
     if not profile.allow_personalization:
         profile = ProfileSnapshot(allow_personalization=False)
+    else:
+        search_signals = load_search_history_fallback(session, user_id)
+        profile = apply_search_history_to_profile(profile, search_signals)
 
     candidates = fetch_candidates(
         session,
@@ -168,16 +250,152 @@ def recommend(
         }
 
     excluded = set(exclude_ids or ())
-    if excluded:
-        unseen = [c for c in candidates if c.listing_id not in excluded]
-        seen = [c for c in candidates if c.listing_id in excluded]
-        items = rank_candidates(unseen, profile, user_vector, started, limit, weights) if unseen else []
-        if len(items) < limit and seen:
-            fill = rank_candidates(seen, profile, user_vector, started, len(seen), weights)
+    items: list[RecommendationItem] = []
+    selected_ids: set[str] = set()
+
+    def _add_from_pool(pool: list[Candidate]) -> None:
+        if len(items) >= limit or not pool:
+            return
+        unseen = [
+            c for c in pool
+            if c.listing_id not in excluded and c.listing_id not in selected_ids
+        ]
+        if not unseen:
+            return
+        ranked = rank_candidates(
+            unseen, profile, user_vector, started, limit - len(items), weights
+        )
+        for item in ranked:
+            if item.listing_id not in selected_ids:
+                items.append(item)
+                selected_ids.add(item.listing_id)
+
+    strict_filtered = [c for c in candidates if hard_filter_pass(c, profile)]
+    _add_from_pool(strict_filtered)
+
+    # Nếu pool hiện tại đã hết phòng chưa xem (hoặc chưa đủ limit), nới lỏng dần điều kiện để mở rộng pool
+    # thay vì lặp lại ngay các phòng đã hiển thị.
+    widest_pool: list[Candidate] = strict_filtered
+    if len(items) < limit:
+        expansion_specs = []
+        # Tier 1: Nới rộng dung sai giá & khoảng cách, bỏ giới hạn phường (giữ tỉnh + tiện ích bắt buộc).
+        if (
+            profile.desired_ward_id
+            or profile.extra_ward_ids
+            or profile.price_min is not None
+            or profile.price_max is not None
+            or profile.max_distance_km is not None
+        ):
+            wider_tol = max(profile.price_tolerance_pct, 50)
+            wider_dist = profile.max_distance_km * 2 if profile.max_distance_km is not None else None
+            wider_profile = ProfileSnapshot(
+                price_min=profile.price_min,
+                price_max=profile.price_max,
+                area_min=profile.area_min,
+                area_max=profile.area_max,
+                desired_province_id=profile.desired_province_id,
+                desired_room_type_id=profile.desired_room_type_id,
+                occupants=profile.occupants,
+                anchor_latitude=profile.anchor_latitude,
+                anchor_longitude=profile.anchor_longitude,
+                max_distance_km=wider_dist,
+                price_tolerance_pct=wider_tol,
+                required_amenity_ids=profile.required_amenity_ids,
+                preferred_amenity_ids=profile.preferred_amenity_ids,
+            )
+            expansion_specs.append((
+                dict(
+                    province_id=profile.desired_province_id,
+                    ward_ids=None,
+                    price_min=profile.price_min,
+                    price_max=profile.price_max,
+                    tolerance_pct=wider_tol,
+                    required_amenity_ids=profile.required_amenity_ids,
+                ),
+                wider_profile,
+            ))
+
+        # Tier 2: Bỏ giới hạn giá & khoảng cách cứng, giữ tỉnh + tiện ích bắt buộc.
+        if (
+            profile.price_min is not None
+            or profile.price_max is not None
+            or profile.max_distance_km is not None
+            or profile.desired_ward_id
+            or profile.extra_ward_ids
+        ):
+            expansion_specs.append((
+                dict(
+                    province_id=profile.desired_province_id,
+                    ward_ids=None,
+                    price_min=None,
+                    price_max=None,
+                    required_amenity_ids=profile.required_amenity_ids,
+                ),
+                None,
+            ))
+
+        # Tier 3: Bỏ tiện ích bắt buộc, giữ tỉnh.
+        if profile.required_amenity_ids:
+            expansion_specs.append((
+                dict(
+                    province_id=profile.desired_province_id,
+                    ward_ids=None,
+                    price_min=None,
+                    price_max=None,
+                    required_amenity_ids=(),
+                ),
+                None,
+            ))
+
+        # Tier 4: Toàn quốc (bỏ luôn giới hạn tỉnh).
+        if profile.desired_province_id:
+            expansion_specs.append((
+                dict(
+                    province_id=None,
+                    ward_ids=None,
+                    price_min=None,
+                    price_max=None,
+                    required_amenity_ids=(),
+                ),
+                None,
+            ))
+
+        seen_query_keys: set[tuple] = set()
+        for kwargs, filter_profile in expansion_specs:
+            if len(items) >= limit:
+                break
+            qkey = (
+                kwargs["province_id"],
+                kwargs["price_min"],
+                kwargs["price_max"],
+                kwargs.get("tolerance_pct", 20),
+                tuple(sorted(kwargs["required_amenity_ids"])),
+                filter_profile is not None,
+            )
+            if qkey in seen_query_keys:
+                continue
+            seen_query_keys.add(qkey)
+            pool = fetch_candidates(session, **kwargs)
+            if filter_profile is not None:
+                pool = [c for c in pool if hard_filter_pass(c, filter_profile)]
+            if pool:
+                widest_pool = pool
+                candidate_count = max(candidate_count, len(pool))
+            _add_from_pool(pool)
+
+    # Chỉ khi toàn bộ pool mở rộng tối đa đã hết phòng chưa xem mới lấy lại phòng đã show.
+    if len(items) < limit and excluded:
+        seen_pool = [
+            c for c in widest_pool
+            if c.listing_id in excluded and c.listing_id not in selected_ids
+        ]
+        if seen_pool:
+            fill = rank_candidates(seen_pool, profile, user_vector, started, len(seen_pool), weights)
             random.shuffle(fill)
-            items.extend(fill[: limit - len(items)])
-    else:
-        items = rank_candidates(candidates, profile, user_vector, started, limit, weights)
+            for item in fill[: limit - len(items)]:
+                if item.listing_id not in selected_ids:
+                    items.append(item)
+                    selected_ids.add(item.listing_id)
 
     latency_ms = int((datetime.now() - started).total_seconds() * 1000)
     _log_request(

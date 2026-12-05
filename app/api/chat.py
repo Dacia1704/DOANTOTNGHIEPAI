@@ -104,7 +104,7 @@ def _prepare(body, user_id):
         )
 
 
-def _search(filters, exclude_ids=None):
+def _search(filters, exclude_ids=None, preferred_province_id=None):
     with core_session_factory() as session:
         settings = get_settings()
         return search_with_suggestions(
@@ -114,6 +114,7 @@ def _search(filters, exclude_ids=None):
             area_tolerance_pct=settings.chat_area_tolerance_pct,
             area_tolerance_max_m2=settings.chat_area_tolerance_max_m2, limit=8,
             exclude_ids=exclude_ids,
+            preferred_province_id=preferred_province_id,
         )
 
 
@@ -222,7 +223,7 @@ async def _turn_events(turn, gateway, previous, catalogue, profile, ward_lookup,
     # Persist only conversational intent; profile defaults are re-applied per turn.
     turn.filters = explicit_filters.model_dump(exclude_none=True)
     exclude_ids = shown_ids if want_more else ()
-    payloads = await asyncio.to_thread(_search, filters, exclude_ids)
+    payloads = await asyncio.to_thread(_search, filters, exclude_ids, profile.get("province_id"))
     turn.listing_ids = [p["id"] for p in payloads]
     yield _sse("listings", {"items": payloads})
     if not payloads or payloads[0].get("match_type"):

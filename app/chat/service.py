@@ -99,14 +99,22 @@ _MORE_OPTIONS_CUES = (
     "lua chon khac",
     "phong khac",
     "goi y khac",
+    "goi y them",
     "them lua chon",
     "them phong",
     "xem them",
+    "tim them",
     "con phong nao khac",
     "con phong khac",
+    "con phong nao nua",
+    "con phong nua",
+    "co phong khac",
+    "co phong nao khac",
     "doi phong khac",
+    "doi lua chon",
     "con lua chon nao",
     "cac lua chon khac",
+    "lam moi",
 )
 
 
@@ -171,6 +179,7 @@ def profile_defaults(session: Session, user_id: str) -> dict:
         return {}
 
     defaults: dict = {}
+    defaults["province_id"] = profile.desired_province_id
     defaults["ward_id"] = profile.desired_ward_id
     if profile.price_min is not None:
         defaults["price_min"] = int(profile.price_min)

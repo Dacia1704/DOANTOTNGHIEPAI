@@ -211,12 +211,19 @@ def test_tolerance_relaxation_stages_hard_caps_and_immutability():
             assert items_p[0]["match_type"] == "PRICE"
             assert "vượt ngân sách 200,000" in items_p[0]["differences"][0]
 
-            # 2. Vượt quá giới hạn nới lỏng giá (tìm <= 1tr ở Cầu Giấy, không phòng nào trong vòng 1.2tr) -> rỗng
-            items_none = search_with_suggestions(session, SearchFilters(ward_or_area="Cầu Giấy", price_max=1_000_000))
-            assert items_none == []
-            msg_none = compose_suggestions(items_none, SearchFilters(ward_or_area="Cầu Giấy", price_max=1_000_000, amenities=["Điều hòa"]))
-            assert "1.2 triệu" in msg_none
-            assert "Điều hòa" in msg_none
+            # 2. Vượt quá giới hạn nới lỏng nhỏ (tìm <= 1tr ở Cầu Giấy) -> vẫn mở rộng tiếp để tìm phòng gần nhất, KHÔNG trả rỗng!
+            items_expanded = search_with_suggestions(
+                session, SearchFilters(ward_or_area="Cầu Giấy", price_max=1_000_000)
+            )
+            assert len(items_expanded) >= 1
+            assert items_expanded[0]["id"] == "l-cg-1"  # 2.5tr gần mức 1tr nhất trong Cầu Giấy
+            assert "vượt ngân sách 1,500,000" in items_expanded[0]["differences"][0]
+            msg_expanded = compose_suggestions(
+                items_expanded,
+                SearchFilters(ward_or_area="Cầu Giấy", price_max=1_000_000, amenities=["Điều hòa"]),
+            )
+            assert "không tìm thấy" not in msg_expanded.lower()
+            assert "đã kiểm tra cả mức giá tới" not in msg_expanded.lower()
 
             # 3. Nới lỏng KHU VỰC LÂN CẬN trong bán kính 5km cùng tỉnh:
             # Tìm phòng giá <= 2.7tr, diện tích <= 19m2 ở Cầu Giấy -> l-tx-1 ở Thanh Xuân (~4.8km) khớp chính xác giá/diện tích
@@ -228,21 +235,46 @@ def test_tolerance_relaxation_stages_hard_caps_and_immutability():
             assert len(items_nearby) >= 1
             assert items_nearby[0]["match_type"] in ("NEARBY", "AREA")
 
-            # 4. Phường không có tọa độ centroid (Tây Hồ) -> KHÔNG tự đoán tọa độ, chỉ nới giá/diện tích hoặc trả rỗng
+            # 4. Phường không có tọa độ centroid (Tây Hồ) -> mở rộng sang toàn tỉnh Hà Nội, KHÔNG trả rỗng
             items_no_centroid = search_with_suggestions(
                 session,
                 SearchFilters(ward_or_area="Tây Hồ", price_max=3_000_000),
             )
-            assert items_no_centroid == []
+            assert len(items_no_centroid) >= 1
+            assert any("khác phường yêu cầu" in d for d in items_no_centroid[0]["differences"])
 
-            # 5. Bảo toàn ràng buộc cứng (room_type="Căn hộ", occupants=4): KHÔNG bao giờ nới lỏng loại phòng / sức chứa!
+            # 5. Nếu có phòng khớp loại phòng ("Căn hộ") trong điều kiện nới lỏng -> ưu tiên đúng loại phòng trước
             items_hard = search_with_suggestions(
                 session,
                 SearchFilters(ward_or_area="Cầu Giấy", room_type="Căn hộ", price_max=3_500_000),
             )
             assert all(item["room_type_name"] == "Căn hộ" for item in items_hard)
 
-            # 6. Tiện ích không tồn tại trong DB -> FilterResolutionError ngay lập tức
+            # 6. Kết hợp quá khắt khe (giá siêu thấp + loại phòng hiếm + tiện ích + khu vực + tỉnh khác) -> vẫn mở rộng tối đa đến khi có phòng
+            items_extreme = search_with_suggestions(
+                session,
+                SearchFilters(
+                    ward_or_area="Tây Hồ",
+                    price_max=500_000,
+                    area_min=80,
+                    room_type="Căn hộ",
+                    occupants=10,
+                    amenities=["Điều hòa", "Ban công"],
+                ),
+            )
+            assert len(items_extreme) >= 1
+            msg_extreme = compose_suggestions(
+                items_extreme,
+                SearchFilters(
+                    ward_or_area="Tây Hồ",
+                    price_max=500_000,
+                    amenities=["Điều hòa", "Ban công"],
+                ),
+            )
+            assert "không tìm thấy" not in msg_extreme.lower()
+            assert "chưa tìm thấy" not in msg_extreme.lower()
+
+            # 7. Tiện ích không tồn tại trong DB -> FilterResolutionError ngay lập tức
             with pytest.raises(FilterResolutionError, match="hồ bơi"):
                 search_with_suggestions(session, SearchFilters(ward_or_area="Cầu Giấy", amenities=["hồ bơi"]))
     finally:
@@ -380,6 +412,173 @@ async def test_chat_endpoint_handles_filter_resolution_error_all_providers_faile
                 assert remaining_leases == []
                 messages = session.query(AiMessage).all()
                 assert len(messages) == 4  # 2 lượt x (USER + ASSISTANT)
+    finally:
+        core_engine.dispose()
+        ai_engine.dispose()
+
+
+def test_refresh_and_more_options_expand_pool_before_repeating():
+    from app.chat.service import is_more_options_request
+    from app.db.models_core import TenantProfile
+    from app.recommend.service import recommend
+
+    assert is_more_options_request("còn phòng khác không?")
+    assert is_more_options_request("làm mới")
+
+    core_engine, ai_engine, core_factory, ai_factory = create_inmemory_dbs()
+    try:
+        with core_factory() as session:
+            seed_realistic_rental_db(session)
+            session.add(
+                TenantProfile(
+                    id="tp-refresh",
+                    user_id="u-refresh",
+                    desired_province_id="prov-hn",
+                    desired_ward_id="ward-cg",
+                    price_max=3_000_000,
+                    allow_personalization=True,
+                )
+            )
+            session.commit()
+
+            # 1. Chat: đã show hết phòng khớp chính xác ở Cầu Giấy (l-cg-1) -> xin "còn phòng khác không?"
+            #    phải nới điều kiện để lấy phòng mới chưa từng show (không lặp lại l-cg-1).
+            more_items = search_with_suggestions(
+                session,
+                SearchFilters(ward_or_area="Cầu Giấy", price_max=3_000_000),
+                exclude_ids=["l-cg-1"],
+            )
+            assert len(more_items) >= 1
+            assert all(item["id"] != "l-cg-1" for item in more_items)
+
+            # 2. Landing recommend: lần 1 lấy phòng đúng pool Cầu Giấy <= 3tr (l-cg-1)
+            with patch("app.recommend.service._log_request"):
+                first = recommend(session, "u-refresh", limit=2, source="HOME")
+                first_ids = [item.listing_id for item in first.items]
+                assert "l-cg-1" in first_ids
+
+                # Lần 2 ấn làm mới (exclude toàn bộ first_ids):
+                # phải mở rộng pool ra phường/giá khác để lấy phòng mới chưa show, không lặp lại first_ids nếu DB còn phòng khác.
+                refreshed = recommend(session, "u-refresh", limit=2, source="HOME", exclude_ids=first_ids)
+                refreshed_ids = [item.listing_id for item in refreshed.items]
+                assert len(refreshed_ids) == 2
+                assert set(refreshed_ids).isdisjoint(set(first_ids))
+    finally:
+        core_engine.dispose()
+        ai_engine.dispose()
+
+
+def test_ambiguous_ward_across_provinces_never_blocks_with_vague_question():
+    from app.db.models_core import Listing, Property, Province, Room, Ward
+
+    core_engine, ai_engine, core_factory, _ = create_inmemory_dbs()
+    try:
+        with core_factory() as session:
+            seed_realistic_rental_db(session)
+            # Thêm tỉnh thứ 2 cũng có phường/xã tên "Hà Đông" (không có phòng) và Hà Nội có "Phường Hà Đông" (có phòng)
+            session.add(Province(id="prov-gl", code="GL", name="Tỉnh Gia Lai"))
+            session.add(Ward(id="ward-hd-hn", code="HDHN", province_id="p-hn", name="Phường Hà Đông"))
+            session.add(Ward(id="ward-hd-gl", code="HDGL", province_id="prov-gl", name="Xã Hà Đông"))
+            session.add(
+                Property(
+                    id="prop-hd-hn",
+                    landlord_id="landlord-1",
+                    property_type_id="pt-1",
+                    name="Nhà trọ Hà Đông",
+                    rental_mode="BY_ROOM",
+                    province_id="p-hn",
+                    ward_id="ward-hd-hn",
+                    address_line="10 Quang Trung, Hà Đông",
+                    latitude=20.9719,
+                    longitude=105.7771,
+                )
+            )
+            session.add(
+                Listing(
+                    id="l-hd-hn-1",
+                    property_id="prop-hd-hn",
+                    title="Phòng trọ Hà Đông 2.5tr",
+                    status="PUBLISHED",
+                    expires_at=datetime.now() + timedelta(days=30),
+                    published_at=datetime.now(),
+                    created_at=datetime.now(),
+                )
+            )
+            session.add(
+                Room(
+                    id="r-hd-hn-1",
+                    property_id="prop-hd-hn",
+                    room_number="101",
+                    room_type_id="rt-tro",
+                    price=2_500_000,
+                    area_m2=20,
+                    max_occupants=2,
+                    rental_status="AVAILABLE",
+                )
+            )
+            session.commit()
+
+            items = search_with_suggestions(
+                session,
+                SearchFilters(ward_or_area="Hà Đông", price_max=1_000_000),
+            )
+            assert len(items) >= 1
+            assert items[0]["id"] == "l-hd-hn-1"
+    finally:
+        core_engine.dispose()
+        ai_engine.dispose()
+
+
+def test_recommend_uses_listing_search_history_when_profile_missing_or_partial():
+    from app.db.models_core import ListingSearchHistory, TenantProfile
+    from app.recommend.service import recommend
+
+    core_engine, ai_engine, core_factory, _ = create_inmemory_dbs()
+    try:
+        with core_factory() as session:
+            seed_realistic_rental_db(session)
+            # User chưa có TenantProfile nhưng từng tìm ở Thanh Xuân <= 2.8tr
+            session.add(
+                ListingSearchHistory(
+                    id="lsh-1",
+                    user_id="u-search-hist",
+                    source="SEARCH_PAGE",
+                    province_id="p-hn",
+                    ward_id="w-tx",
+                    price_max=2_800_000,
+                    result_count=1,
+                    created_at=datetime.now(),
+                )
+            )
+            # User đã tắt cá nhân hóa -> KHÔNG được dùng lịch sử tìm kiếm
+            session.add(
+                TenantProfile(
+                    id="tp-disabled",
+                    user_id="u-no-pers",
+                    allow_personalization=False,
+                )
+            )
+            session.add(
+                ListingSearchHistory(
+                    id="lsh-2",
+                    user_id="u-no-pers",
+                    source="SEARCH_PAGE",
+                    province_id="p-hn",
+                    ward_id="w-tx",
+                    price_max=2_800_000,
+                    result_count=1,
+                    created_at=datetime.now(),
+                )
+            )
+            session.commit()
+
+            with patch("app.recommend.service._log_request"):
+                rec = recommend(session, "u-search-hist", limit=3, source="HOME")
+                assert len(rec.items) >= 1
+                assert rec.items[0].listing_id == "l-tx-1"
+
+                rec_disabled = recommend(session, "u-no-pers", limit=3, source="HOME")
+                assert rec_disabled.personalization_used is False
     finally:
         core_engine.dispose()
         ai_engine.dispose()

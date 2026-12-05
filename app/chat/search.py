@@ -72,13 +72,24 @@ _AMENITY_SYNONYMS: dict[str, str] = {
 }
 
 
-def resolve_locations(session: Session, area: str | None, province: str | None = None):
+def resolve_locations(
+    session: Session,
+    area: str | None,
+    province: str | None = None,
+    *,
+    preferred_province_id: str | None = None,
+):
     provinces = session.execute(select(Province.id, Province.name)).all()
     province_ids = []
     if province:
         needle = canonical_province_needle(province)
-        province_ids = [pid for pid, name in provinces if needle and needle in place_name(name)]
-        if len(province_ids) != 1:
+        exact_p = [pid for pid, name in provinces if needle and needle == place_name(name)]
+        province_ids = exact_p or [
+            pid for pid, name in provinces if needle and needle in place_name(name)
+        ]
+        if len(province_ids) > 1 and preferred_province_id in province_ids:
+            province_ids = [preferred_province_id]
+        if not province_ids:
             raise FilterResolutionError(
                 "Bạn vui lòng cho biết rõ tỉnh hoặc thành phố muốn tìm."
             )
@@ -86,25 +97,53 @@ def resolve_locations(session: Session, area: str | None, province: str | None =
         return [], province_ids
     needle = place_name(area)
     wards = session.execute(select(Ward.id, Ward.name, Ward.province_id)).all()
-    matched = [
+    exact_matched = [
         (wid, pid)
         for wid, name, pid in wards
         if (not province_ids or pid in province_ids)
-        and (needle == place_name(name) or needle in place_name(name))
+        and needle
+        and needle == place_name(name)
+    ]
+    matched = exact_matched or [
+        (wid, pid)
+        for wid, name, pid in wards
+        if (not province_ids or pid in province_ids)
+        and needle
+        and needle in place_name(name)
     ]
     if matched:
-        if len({pid for _, pid in matched}) > 1:
-            raise FilterResolutionError(
-                "Khu vực này có ở nhiều tỉnh. Bạn muốn tìm ở tỉnh nào?"
-            )
-        return [wid for wid, _ in matched], list({pid for _, pid in matched})
+        matched_pids = list(dict.fromkeys(pid for _, pid in matched))
+        if len(matched_pids) > 1:
+            if preferred_province_id and preferred_province_id in matched_pids:
+                matched = [(wid, pid) for wid, pid in matched if pid == preferred_province_id]
+            else:
+                active_pids = set(
+                    session.execute(
+                        inventory_query()
+                        .with_only_columns(Property.province_id)
+                        .where(Property.ward_id.in_([wid for wid, _ in matched]))
+                        .distinct()
+                    ).scalars().all()
+                )
+                if active_pids:
+                    matched = [(wid, pid) for wid, pid in matched if pid in active_pids]
+        return [wid for wid, _ in matched], list(dict.fromkeys(pid for _, pid in matched))
     prov_needle = canonical_province_needle(area)
-    matches = [
+    exact_prov = [
+        pid
+        for pid, name in provinces
+        if prov_needle and prov_needle == place_name(name) and (not province_ids or pid in province_ids)
+    ]
+    matches = exact_prov or [
         pid
         for pid, name in provinces
         if prov_needle and prov_needle in place_name(name) and (not province_ids or pid in province_ids)
     ]
     if len(matches) == 1:
+        return [], matches
+    if len(matches) > 1:
+        if preferred_province_id and preferred_province_id in matches:
+            return [], [preferred_province_id]
         return [], matches
     raise FilterResolutionError(
         "Mình chưa xác định được khu vực. Bạn cho biết tên phường và tỉnh nhé?"
@@ -154,25 +193,29 @@ def _deviation(column, low, high):
 
 def build_listing_query(filters: SearchFilters, *, price_tolerance_pct=0,
                         price_tolerance_max_vnd=500_000, area_tolerance_pct=0,
-                        area_tolerance_max_m2=5, limit=20):
+                        area_tolerance_max_m2=5, limit=20,
+                        ignore_price=False, ignore_area=False,
+                        ignore_room_type=False, ignore_occupants=False):
     stmt = inventory_query()
-    price_low, price_high = expanded_bounds(filters.price_min, filters.price_max,
-                                            price_tolerance_pct, price_tolerance_max_vnd)
-    area_low, area_high = expanded_bounds(filters.area_min, filters.area_max,
-                                          area_tolerance_pct, area_tolerance_max_m2)
-    if price_low is not None:
-        stmt = stmt.where(Room.price >= price_low)
-    if price_high is not None:
-        stmt = stmt.where(Room.price <= price_high)
-    if area_low is not None:
-        stmt = stmt.where(Room.area_m2 >= area_low)
-    if area_high is not None:
-        stmt = stmt.where(Room.area_m2 <= area_high)
-    if filters.room_type:
+    if not ignore_price:
+        price_low, price_high = expanded_bounds(filters.price_min, filters.price_max,
+                                                price_tolerance_pct, price_tolerance_max_vnd)
+        if price_low is not None:
+            stmt = stmt.where(Room.price >= price_low)
+        if price_high is not None:
+            stmt = stmt.where(Room.price <= price_high)
+    if not ignore_area:
+        area_low, area_high = expanded_bounds(filters.area_min, filters.area_max,
+                                              area_tolerance_pct, area_tolerance_max_m2)
+        if area_low is not None:
+            stmt = stmt.where(Room.area_m2 >= area_low)
+        if area_high is not None:
+            stmt = stmt.where(Room.area_m2 <= area_high)
+    if not ignore_room_type and filters.room_type:
         stmt = stmt.where(
             func.lower(RoomType.name) == filters.room_type.strip().lower()
         )
-    if filters.occupants is not None:
+    if not ignore_occupants and filters.occupants is not None:
         stmt = stmt.where(
             or_(Room.max_occupants.is_(None), Room.max_occupants >= filters.occupants)
         )
@@ -193,12 +236,18 @@ def fetch_listing_cards(
     limit=20,
     property_distances=None,
     exclude_ids=None,
+    ignore_price=False,
+    ignore_area=False,
+    ignore_room_type=False,
+    ignore_occupants=False,
 ):
     stmt = build_listing_query(
         filters, price_tolerance_pct=price_tolerance_pct,
         price_tolerance_max_vnd=price_tolerance_max_vnd,
         area_tolerance_pct=area_tolerance_pct,
         area_tolerance_max_m2=area_tolerance_max_m2, limit=None,
+        ignore_price=ignore_price, ignore_area=ignore_area,
+        ignore_room_type=ignore_room_type, ignore_occupants=ignore_occupants,
     )
     if exclude_ids:
         stmt = stmt.where(Listing.id.not_in(list(exclude_ids)))
@@ -214,7 +263,7 @@ def fetch_listing_cards(
     # LIMIT unique listings, not room rows. The window operates after every filter.
     price_gap = _deviation(Room.price, filters.price_min, filters.price_max)
     area_gap = _deviation(Room.area_m2, filters.area_min, filters.area_max)
-    relaxed = price_tolerance_pct or area_tolerance_pct
+    relaxed = bool(price_tolerance_pct or area_tolerance_pct or ignore_price or ignore_area)
     room_order = (price_gap, area_gap, Room.price, Room.id) if relaxed else (Room.price, Room.id)
     ranked = (
         stmt.order_by(None)

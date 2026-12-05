@@ -184,6 +184,24 @@ class ListingContactEvent(CoreBase):
     created_at: Mapped[object] = mapped_column(DateTime)
 
 
+class ListingSearchHistory(CoreBase):
+    __tablename__ = "listing_search_history"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(36))
+    source: Mapped[str] = mapped_column(String(20))
+    keyword: Mapped[str | None] = mapped_column(String(255))
+    province_id: Mapped[str | None] = mapped_column(String(36))
+    ward_id: Mapped[str | None] = mapped_column(String(36))
+    price_min: Mapped[object | None] = mapped_column(Numeric(12, 2))
+    price_max: Mapped[object | None] = mapped_column(Numeric(12, 2))
+    area_min: Mapped[object | None] = mapped_column(Numeric(8, 2))
+    area_max: Mapped[object | None] = mapped_column(Numeric(8, 2))
+    room_type_id: Mapped[str | None] = mapped_column(String(36))
+    result_count: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[object] = mapped_column(DateTime)
+
+
 class CoreUser(CoreBase):
     """Bảng users. AI service chỉ được cấp quyền đọc các cột an toàn.
 
